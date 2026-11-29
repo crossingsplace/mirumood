@@ -611,13 +611,21 @@ const originalLoadedIds = new Set(); // 原本データを取得できた画像I
 // (pumpDecodeQueue/scheduleDecodeRetry)・裏読み(scheduleBackgroundPrefetch)の両方が
 // ここに書き込む共通の状態で、進捗表示やボード上の×印バッジの判断に使う。
 const permanentlyFailedIds = new Set();
+const ORIGINAL_FETCH_TIMEOUT_MS = 180000;
 function getOriginalBlob(imgId, rec) {
   if (inflightOriginal.has(imgId)) return inflightOriginal.get(imgId);
   const ref = displayRef(rec); // 動画はposter(静止画)を「表示用の原本」として扱う。動画本体は再生時まで落とさない
   if (!ref) return Promise.reject(Object.assign(new Error('no display source for this item'), { permanent: true }));
-  const p = getBlob(ref)
+  // 保険: 取得がどこかで応答しないまま固まった場合でも、取得中のPromiseを永久に共有し続けて
+  // 同じ画像の再試行まで巻き込まないよう、一定時間で見切りをつける(大きいファイルの通常の
+  // ダウンロードは十分収まる長さにしてある)。
+  let timer;
+  const p = Promise.race([
+    getBlob(ref),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('original fetch timed out')), ORIGINAL_FETCH_TIMEOUT_MS); }),
+  ])
     .then(blob => { originalLoadedIds.add(imgId); permanentlyFailedIds.delete(imgId); return blob; })
-    .finally(() => inflightOriginal.delete(imgId));
+    .finally(() => { clearTimeout(timer); inflightOriginal.delete(imgId); });
   inflightOriginal.set(imgId, p);
   return p;
 }
@@ -4688,6 +4696,16 @@ const LocalCache = (() => {
 })();
 /* ==================== /LOCAL-CACHE ==================== */
 
+const CACHE_READ_TIMEOUT_MS = 4000; // ローカルキャッシュ読み取りの待ち上限(正常なら数ms〜数百ms)
+const CACHE_READ_TIMEOUTS_TO_BYPASS = 3; // 連続でこの回数タイムアウトしたら、このセッション中はキャッシュを迂回する
+let cacheReadTimeouts = 0, cacheReadBypass = false;
+function noteCacheReadTimeout() {
+  cacheReadTimeouts++;
+  if (cacheReadBypass || cacheReadTimeouts < CACHE_READ_TIMEOUTS_TO_BYPASS) return;
+  cacheReadBypass = true;
+  console.warn('[MiruMood] local cache reads are not responding — bypassing the local cache for this session and loading from Google Drive directly');
+  try { toast('Local cache is not responding — loading from Google Drive instead (reload to retry the cache)'); } catch {}
+}
 async function driveDownloadBlob(fileId, opts) {
   // driveIdが無い(null/未設定)画像レコードが実在する(アップロードが何らかの理由で
   // 記録されなかった等)。これに気づかず毎回ネットワークへ投げると、
@@ -4701,9 +4719,18 @@ async function driveDownloadBlob(fileId, opts) {
   const board = opts && opts.board; // ボードごとにキャッシュを分けるためのタグ(未指定なら「Unsorted」扱い)
   const account = opts && opts.account; // アカウントごとにキャッシュを分けるためのタグ(未指定なら「Unknown Account」扱い)
   const onBytes = opts && opts.onBytes; // (受信済みバイト数, 合計バイト数|null) => void。指定時のみストリーム読みして本物の進捗を出す。
-  if (!noCache) {
-    const cached = await LocalCache.get(fileId, board, account);
-    if (cached) { if (onBytes) onBytes(cached.size, cached.size); return cached; } // 既にキャッシュ済みなら即100%として報告する
+  if (!noCache && !cacheReadBypass) {
+    // ローカルキャッシュの読み取りが、エラーにもならず永久に返ってこない環境が実際にあった
+    // (あるPCで特定のボードだけ、LocalCache.get()が15秒以上応答せず、Driveからなら1秒で取れる状態)。
+    // これを待ち続けると前面の取得枠(DECODE_CONCURRENCY)が全部埋まり、ボード全体が止まって見える。
+    // 一定時間で見切りをつけて「キャッシュなし」扱いでDriveへ取りに行く。
+    let timedOut = false;
+    const cached = await Promise.race([
+      LocalCache.get(fileId, board, account).catch(() => null),
+      new Promise(r => setTimeout(() => { timedOut = true; r(null); }, CACHE_READ_TIMEOUT_MS)),
+    ]);
+    if (timedOut) noteCacheReadTimeout();
+    else if (cached) { cacheReadTimeouts = 0; if (onBytes) onBytes(cached.size, cached.size); return cached; } // 既にキャッシュ済みなら即100%として報告する
   }
   const res = await driveApiFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`);
   if (!res.ok) throw new Error('download failed');
@@ -4726,7 +4753,9 @@ async function driveDownloadBlob(fileId, opts) {
   } else {
     blob = await res.blob();
   }
-  if (!noCache) LocalCache.put(fileId, blob, board, account).catch(() => {}); // 保存は非同期・失敗しても無視(表示自体はブロックしない)
+  // 読み取りが固まる状態のキャッシュには書き込みも固まる可能性が高く、応答の無い書き込みが
+  // 画像の数だけ溜まる(=blobをメモリに抱えたまま)のを避けるため、迂回中は書き込みもしない。
+  if (!noCache && !cacheReadBypass) LocalCache.put(fileId, blob, board, account).catch(() => {}); // 保存は非同期・失敗しても無視(表示自体はブロックしない)
   return blob;
 }
 // キャッシュの保存先フォルダを選ばせる(Chrome/Edgeのみ)。この端末のブラウザだけに閉じた設定で、
