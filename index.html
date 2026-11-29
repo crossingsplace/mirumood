@@ -58,6 +58,8 @@
   #bar button:hover{background:#ffffff14}
   #bar .sep{width:1px;background:var(--line);margin:3px 2px}
   #driveAuthBtn.connected{color:var(--accent)}
+  #driveAuthBtn.needs-reauth{cursor:pointer;color:#17181c;background:var(--accent);border-radius:5px;font-weight:600}
+  #driveAuthBtn.needs-reauth:hover{opacity:.85}
   #driveState{padding:5px 6px;font-size:11px;color:var(--dim);white-space:nowrap;align-self:center}
   #driveState.dirty{color:var(--accent)}
   #cacheState{padding:5px 6px;font-size:11px;color:var(--dim);white-space:nowrap;align-self:center;cursor:pointer}
@@ -368,6 +370,9 @@
 
 <script>
 'use strict';
+// Googleトークン切れで「ユーザーの再接続待ち」かどうか。描画・進捗表示など初期化中から参照されるので先頭で宣言する
+let driveAuthNeedsUser = false;
+const authDeferredDecodes = new Map(); // key -> {imgId, lod}。トークン切れで保留中の取得(再接続後に再開)
 /* =====================================================================
  * mini ZIP (store方式・無圧縮)
  * 画像は元々圧縮済みなので再圧縮せず格納する。
@@ -564,6 +569,14 @@ function pumpDecodeQueue() {
     }).catch(err => {
       decodeActive--;
       pendingDecodes.delete(key);
+      if (err && err.authRequired) {
+        // トークン切れでDriveに行けなかっただけ(画像自体の問題ではない)。失敗回数には数えず保留にし、
+        // 再接続できた時点でonDriveAuthRestored()から自動で再開する。
+        authDeferredDecodes.set(key, { imgId, lod });
+        try { updateStatus(); } catch {}
+        pumpDecodeQueue();
+        return;
+      }
       console.warn('[MiruMood] decode failed for', key, err); // 失敗の中身が見えないと切り分けできないため、必ずコンソールに残す
       if (err && err.permanent) {
         // driveId無し等、何度リトライしても直りようがない失敗。5回リトライのサイクルに
@@ -583,6 +596,7 @@ function pumpDecodeQueue() {
 function requestDecode(imgId, lod) {
   const key = imgId + ':' + lod;
   if (bmpCache.has(key) || pendingDecodes.has(key)) return;
+  if (authDeferredDecodes.has(key)) return; // 再接続待ち。描画のたびに即失敗を繰り返さないよう、ここで止める
   pendingDecodes.add(key); // キューに並んでいる間も「対応中」として扱い、二重に並ばないようにする
   decodeQueue.push({ imgId, lod, key });
   pumpDecodeQueue();
@@ -634,12 +648,15 @@ function scheduleBackgroundPrefetch() {
     // 完全に停止してしまう不具合があった。driveUserEmailは明示的なサインアウトでしか
     // クリアされないので、これで「本当に未サインイン」かどうかを判定する。
     if (!driveUserEmail) return; // 本当に未サインインなら、何もせず終える(再スケジュールしない)
+    // 再接続待ちの間は裏読みを止める(再スケジュールもしない)。以前はここで「また後で試す」を
+    // アイドルのたびに繰り返し、そのたびにブロックされるポップアップを開こうとしていた。
+    // 再接続できればonDriveAuthRestored()が再開させる。
+    if (driveAuthNeedsUser) return;
     if (!driveSignedIn()) {
       // トークンが切れているだけで、サインイン自体は有効なはずなので、確認画面を出さずに
-      // 裏側で静かに取り直す(driveApiFetch経由の通常のリクエストも同じ仕組みで自動回復するが、
-      // ここでは先に取り直しておくことで、この後の並行フェッチが軒並み401を踏むのを防ぐ)。
+      // 裏側で静かに取り直す(ここで先に取り直しておくことで、この後の並行フェッチが軒並み401を踏むのを防ぐ)。
       try { await requestDriveToken(true); } catch {}
-      if (!driveSignedIn()) { scheduleBackgroundPrefetch(); return; } // 静かな取り直しも駄目だったので、また後で試す
+      if (!driveSignedIn()) return; // 取り直せなかった=再接続待ちに入ったので、ここで止める
     }
     const used = [...new Set(items.filter(i => i.imgId).map(i => i.imgId))];
     const targets = [];
@@ -656,9 +673,9 @@ function scheduleBackgroundPrefetch() {
 
     // 単純なワーカープール: BG_PREFETCH_CONCURRENCY本を並行して走らせ、1本が終わったら
     // targetsの次の1枚に取り掛かる。1枚失敗しても、他の枚のワーカーは止まらずに進み続ける。
-    let cursor = 0;
+    let cursor = 0, authStop = false;
     async function worker() {
-      while (cursor < targets.length) {
+      while (!authStop && cursor < targets.length) {
         const id = targets[cursor++];
         try {
           // getOriginalBlob()は同じ画像への重複リクエストを避けるため取得中のPromiseを
@@ -674,6 +691,10 @@ function scheduleBackgroundPrefetch() {
           ]);
           bgPrefetchFailCount.delete(id);
         } catch (err) {
+          if (err && err.authRequired) {
+            authStop = true; // トークン切れ。失敗回数には数えず、このバッチはここで打ち切る
+            break;
+          }
           console.warn('[MiruMood] background prefetch failed for', id, err);
           if (err && err.permanent) {
             // driveId無し等、何度リトライしても直りようがない失敗。5回リトライのサイクルに
@@ -702,7 +723,8 @@ function scheduleBackgroundPrefetch() {
       // 何が起きても(想定外の例外が起きた場合も含めて)、まだ続きがあるかもしれないので
       // 必ず次のアイドル時にまた確認する。ここをtry/finallyの外に出してしまうと、
       // 何かの拍子に例外が起きただけで裏読みがまるごと停止してしまう。
-      scheduleBackgroundPrefetch();
+      // (再接続待ちの場合だけは止めておき、onDriveAuthRestored()からの再開に任せる)
+      if (!driveAuthNeedsUser) scheduleBackgroundPrefetch();
     }
   };
   if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 4000 });
@@ -1422,6 +1444,12 @@ function updateLoadProgress() {
     return;
   }
   const pct = Math.round((loaded / used.length) * 100);
+  if (driveAuthNeedsUser) {
+    el.textContent = `Paused at ${pct}% (${loaded}/${used.length}) — Google session expired. Click "Reconnect Google" at the top-left`;
+    el.style.color = 'var(--accent)';
+    el.style.display = 'block';
+    return;
+  }
   el.textContent = gaveUp > 0
     ? `Loading full-res images… ${pct}% (${loaded}/${used.length}, ${gaveUp} failed)`
     : `Loading full-res images… ${pct}% (${loaded}/${used.length})`;
@@ -3437,8 +3465,15 @@ function loadScriptOnce(src) {
 async function ensureGisReady() {
   if (gisReady) return;
   await loadScriptOnce('https://accounts.google.com/gsi/client');
+  // callback/error_callbackは要求ごとに差し替えず、「今GISに投げている要求」(gisActiveRequest)へ
+  // 振り分ける。以前は要求のたびにtokenClient.callbackを上書きしていたため、並行して飛んだ
+  // 複数の要求のうち最後の1つ以外は永久に応答を受け取れず、20秒のタイムアウト待ちになっていた。
+  // error_callbackは、ポップアップがブラウザにブロックされた(popup_failed_to_open)等を
+  // 即座に知らせてくれるので、20秒待たずに「ユーザー操作が必要」な状態へ移れる。
   tokenClient = google.accounts.oauth2.initTokenClient({
-    client_id: GOOGLE_CLIENT_ID, scope: DRIVE_SCOPE, callback: () => {}
+    client_id: GOOGLE_CLIENT_ID, scope: DRIVE_SCOPE,
+    callback: resp => { if (gisActiveRequest) gisActiveRequest.onResp(resp); },
+    error_callback: err => { if (gisActiveRequest) gisActiveRequest.onError(err); }
   });
   gisReady = true;
 }
@@ -3466,35 +3501,103 @@ function restoreDriveToken() { // ページ再読み込み直後、有効なト�
 function clearPersistedDriveToken() {
   try { sessionStorage.removeItem(DRIVE_TOKEN_KEY); } catch {}
 }
-function requestDriveToken(silentOnly) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (fn, val) => { if (settled) return; settled = true; clearTimeout(timer); fn(val); };
-    // サイレント認証が失敗した後、確認画面(ポップアップ)を開こうとする経路がある。ここに来る
-    // 呼び出しは、ユーザーの直接のクリックからかなり離れたタイミング(裏側のキャッシュ処理の
-    // 途中など)で起きることがあり、その場合ポップアップがブラウザにブロックされて二度と
-    // コールバックが呼ばれないことがある。タイムアウトが無いと、これを待っている全ての処理が
-    // 永久に固まってしまうため、一定時間で必ず諦めてはっきりしたエラーにする。
-    const timer = setTimeout(() => {
-      finish(reject, new Error('Sign-in timed out (a popup may have been blocked). Please sign in again from the right-click menu.'));
-    }, 20000);
-    ensureGisReady().then(() => {
-      let escalated = false;
-      tokenClient.callback = resp => {
-        if (resp.error) {
-          // サイレント認証(確認画面なし)に失敗した場合だけ、通常の確認画面にフォールバックする
-          if (!escalated && !silentOnly) { escalated = true; tokenClient.requestAccessToken({ prompt: 'consent' }); return; }
-          finish(reject, new Error(resp.error)); return;
-        }
-        driveAccessToken = resp.access_token;
-        driveTokenExpiresAt = Date.now() + (Number(resp.expires_in || 3500) * 1000);
-        persistDriveToken();
-        finish(resolve, driveAccessToken);
-      };
-      tokenClient.requestAccessToken({ prompt: '' }); // まずは確認画面なしのサイレント認証を試みる
-    }, err => finish(reject, err));
-  });
+// ── トークン再取得の制御 ──
+// GISのトークン取得(requestAccessToken)は、prompt:''の「確認画面なし」でも必ずポップアップ窓を
+// 開く仕組みになっている(すぐ自動で閉じるだけ)。そのため、ユーザーのクリックから離れた裏側の
+// 処理(画像の取得・裏読み等)から呼ぶと、ポップアップ許可していないブラウザでは確実にブロックされる。
+// 以前はこれを画像1枚ごとに試みていたため、トークンが切れた状態で大きいボードを開くと
+// 「ブロックされたポップアップ」が数百〜千件発生し、画像が1枚も読み込まれないまま止まっていた。
+// 対策:
+//  1. 同時に走るトークン要求は1本だけにまとめる(single-flight)
+//  2. 裏側からの静かな取り直しが一度失敗したら「ユーザー操作が必要」状態(driveAuthNeedsUser)に入り、
+//     以降の裏側の要求はポップアップを試さずに即座に失敗させる
+//  3. その間、画像の取得失敗は「失敗回数」に数えず保留にしておき、再接続できたら自動で再開する
+//  4. 左上の表示を「Reconnect Google」に変え、クリック(=ポップアップが許される操作)で取り直す
+let gisActiveRequest = null;   // 今GISに投げている要求({onResp, onError, finish})
+let driveTokenInflight = null, driveTokenInflightSilent = false;
+function authRequiredError(detail) {
+  return Object.assign(new Error('Google sign-in required' + (detail ? ' (' + detail + ')' : '')), { authRequired: true });
 }
+function markDriveAuthNeedsUser() {
+  if (driveAuthNeedsUser) return;
+  driveAuthNeedsUser = true;
+  console.warn('[MiruMood] Google token could not be refreshed in the background — waiting for the user to reconnect');
+  try { updateDriveUI(); updateStatus(); } catch {}
+  if (driveUserEmail || driveAccessToken) { try { toast('Google session expired — click "Reconnect Google" at the top-left'); } catch {} }
+}
+function onDriveAuthRestored() {
+  const wasStalled = driveAuthNeedsUser;
+  driveAuthNeedsUser = false;
+  try { updateDriveUI(); } catch {}
+  if (!wasStalled) return;
+  // 保留にしていた画像の取得を再開する
+  const deferred = [...authDeferredDecodes.values()];
+  authDeferredDecodes.clear();
+  for (const { imgId, lod } of deferred) requestDecode(imgId, lod);
+  scheduleBackgroundPrefetch();
+  try { paint(); updateStatus(); } catch {}
+}
+function requestDriveToken(silentOnly) {
+  // 裏側からの要求で、既に「ユーザー操作が必要」と分かっているなら、ポップアップを試さず即座に失敗させる
+  if (silentOnly && driveAuthNeedsUser) return Promise.reject(authRequiredError('waiting for reconnect'));
+  // 既に走っている要求があれば相乗りする(ただし裏側の要求が走っている所へユーザーのクリックが来た場合は、
+  // 確認画面を出せる新しい要求を立て直し、結果は古い要求の待ち手にも渡す)
+  if (driveTokenInflight && (silentOnly || !driveTokenInflightSilent)) return driveTokenInflight;
+  const superseded = gisActiveRequest;
+  const p = new Promise((resolve, reject) => {
+    let settled = false, escalated = false;
+    const req = {};
+    const finish = (ok, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (gisActiveRequest === req) gisActiveRequest = null;
+      if (superseded) superseded.finish(ok, ok ? val : authRequiredError('reconnect failed')); // 置き換えられた古い要求の待ち手にも同じ結果を渡す
+      ok ? resolve(val) : reject(val);
+    };
+    const fail = detail => {
+      if (silentOnly) { markDriveAuthNeedsUser(); finish(false, authRequiredError(detail)); }
+      else finish(false, new Error(detail || 'sign-in failed'));
+    };
+    req.finish = finish;
+    req.supersede = () => clearTimeout(timer); // 新しい要求に置き換えられたら、自分のタイムアウトでは失敗させない
+    req.onResp = resp => {
+      if (resp.error) {
+        // サイレント認証(確認画面なし)に失敗した場合だけ、通常の確認画面にフォールバックする
+        if (!escalated && !silentOnly) { escalated = true; tokenClient.requestAccessToken({ prompt: 'consent' }); return; }
+        fail(resp.error); return;
+      }
+      driveAccessToken = resp.access_token;
+      driveTokenExpiresAt = Date.now() + (Number(resp.expires_in || 3500) * 1000);
+      persistDriveToken();
+      finish(true, driveAccessToken);
+      onDriveAuthRestored();
+    };
+    req.onError = err => fail((err && err.type) || 'popup error'); // popup_failed_to_open / popup_closed など
+    // error_callbackが呼ばれない環境(古いGIS等)でも永久に固まらないよう、保険のタイムアウトは残す
+    const timer = setTimeout(() => fail('timed out — a popup may have been blocked'), 20000);
+    if (superseded) superseded.supersede();
+    ensureGisReady().then(() => {
+      if (settled) return;
+      gisActiveRequest = req;
+      tokenClient.requestAccessToken({ prompt: '' }); // まずは確認画面なしのサイレント認証を試みる
+    }, err => finish(false, err));
+  });
+  driveTokenInflight = p; driveTokenInflightSilent = !!silentOnly;
+  const clear = () => { if (driveTokenInflight === p) driveTokenInflight = null; };
+  p.then(clear, clear);
+  return p;
+}
+// ユーザーのクリックは「ポップアップを開いてよい」瞬間なので、トークンが切れかけ/切れている時は
+// ここで先回りして取り直しておく。こうすると、裏側の処理がトークン切れに当たって止まる前に
+// 静かに更新が済む(ポップアップは一瞬開いてすぐ閉じる)。
+const DRIVE_TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+document.addEventListener('click', () => {
+  if (!(driveUserEmail || driveAccessToken) || !gisReady || driveTokenInflight) return;
+  if (driveAuthNeedsUser) return; // 明示的な「Reconnect Google」クリックに任せる(意図しない確認画面を出さない)
+  if (driveAccessToken && driveTokenExpiresAt - Date.now() > DRIVE_TOKEN_REFRESH_MARGIN_MS) return;
+  requestDriveToken(true).catch(() => {});
+}, true);
 async function ensureDriveToken(silentOnly = false) {
   if (driveSignedIn()) return driveAccessToken;
   restoreDriveToken(); // 直前のページ再読み込みで消えていないか確認
@@ -3529,7 +3632,14 @@ function updateDriveUI() {
   const btn = document.getElementById('driveAuthBtn');
   const label = document.getElementById('gLabel');
   if (!btn || !label) return;
-  if (driveSignedIn()) {
+  btn.classList.toggle('needs-reauth', !!driveAuthNeedsUser);
+  if (driveAuthNeedsUser) {
+    label.textContent = 'Reconnect Google';
+    btn.title = 'Your Google session expired' + (driveUserEmail ? ' (' + driveUserEmail + ')' : '') + ' — click to reconnect';
+    btn.classList.remove('connected');
+    return;
+  }
+  if (driveSignedIn() || driveUserEmail) { // トークンが一時的に切れているだけ(裏で取り直し中)ならアカウント表示のままにする
     label.textContent = driveUserEmail ? driveUserEmail.split('@')[0] : 'Signed in';
     btn.title = 'Signed in as ' + (driveUserEmail || 'Google') + ' — sign out from the right-click menu';
     btn.classList.add('connected');
@@ -3539,6 +3649,17 @@ function updateDriveUI() {
     btn.classList.remove('connected');
   }
 }
+// 再接続待ちの時だけ、左上の表示がクリックできるボタンになる(クリック起点なのでポップアップが許される)
+document.getElementById('driveAuthBtn').addEventListener('click', async () => {
+  if (!driveAuthNeedsUser) return;
+  try {
+    await requestDriveToken(false);
+    if (!driveUserEmail) await fetchDriveUserInfo();
+    toast('Reconnected — resuming');
+  } catch {
+    toast('Reconnect failed — if a popup was blocked, allow popups for this site and try again');
+  }
+});
 async function driveAuthClick() {
   if (driveSignedIn()) {
     try { google.accounts.oauth2.revoke(driveAccessToken, () => {}); } catch {}
@@ -3579,7 +3700,9 @@ async function driveApiFetch(url, options = {}) {
   if (sharedViewResourceKey && currentDriveFolderId) headers['X-Goog-Drive-Resource-Keys'] = `${currentDriveFolderId}/${sharedViewResourceKey}`;
   let res = await fetch(url, Object.assign({}, options, { headers }));
   if (res.status === 401) { // トークン失効：取り直して1回だけ再試行
-    driveAccessToken = null;
+    // 拒否されたトークンをsessionStorageから復元して同じ401を踏み直さないよう、保存分も消しておく
+    driveAccessToken = null; driveTokenExpiresAt = 0;
+    clearPersistedDriveToken();
     await ensureDriveToken(true);
     headers.Authorization = 'Bearer ' + driveAccessToken;
     res = await fetch(url, Object.assign({}, options, { headers }));
